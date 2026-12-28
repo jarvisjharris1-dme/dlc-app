@@ -15,23 +15,75 @@ function getMonthYear(d) {
 function avatarInitials(name) {
   return (name || '').split(' ').map(w => w[0] || '').join('').slice(0, 2).toUpperCase();
 }
+function luncheonOk(m) { return !!(m.luncheon_attended || m.luncheon_waived); }
 function completionStatus(m) {
   const a = [m.class_1, m.class_2, m.class_3, m.class_4].filter(Boolean).length;
-  if (m.app_complete && a === 4 && m.luncheon_attended) return 'done';
-  if (a > 0 || m.photo_taken || m.luncheon_attended) return 'prog';
+  if (m.app_complete && a === 4 && luncheonOk(m)) return 'done';
+  if (m.unresponsive) return 'unresp';
+  if (a > 0 || m.photo_taken || m.luncheon_attended || m.luncheon_waived) return 'prog';
   return 'new';
 }
 function completionLabel(m) {
   const s = completionStatus(m);
   if (s === 'done') return 'Complete';
+  if (s === 'unresp') return 'Unresponsive';
   const a = [m.class_1, m.class_2, m.class_3, m.class_4].filter(Boolean).length;
   return s === 'prog' ? `${a}/4 classes` : 'New';
 }
 function todayStr() { return new Date().toISOString().split('T')[0]; }
+// ── Spreadsheet helpers (read text + font color from .xlsx) ─────────────
+function fmtExcelDate(d) {
+  return `${d.getUTCMonth() + 1}/${d.getUTCDate()}/${d.getUTCFullYear()}`;
+}
+function cellText(cell) {
+  const v = cell.value;
+  if (v === null || v === undefined) return '';
+  if (v instanceof Date) return fmtExcelDate(v);
+  if (typeof v === 'object') {
+    if (Array.isArray(v.richText)) return v.richText.map(r => r.text).join('');
+    if ('result' in v) {
+      const r = v.result;
+      if (r instanceof Date) return fmtExcelDate(r);
+      if (r && typeof r === 'object') return '';
+      return r === null || r === undefined ? '' : String(r);
+    }
+    if (v.text) return String(v.text);
+    return '';
+  }
+  return String(v);
+}
+function argbIsRed(argb) {
+  if (!argb || typeof argb !== 'string') return false;
+  const hex = argb.length === 8 ? argb.slice(2) : argb;
+  const r = parseInt(hex.slice(0, 2), 16), g = parseInt(hex.slice(2, 4), 16), b = parseInt(hex.slice(4, 6), 16);
+  if ([r, g, b].some(Number.isNaN)) return false;
+  return r >= 170 && g <= 90 && b <= 90; // pure red and dark reds (e.g. C00000), not orange/pink
+}
+function fontIsRed(font) {
+  const c = font && font.color;
+  if (!c) return false;
+  if (c.argb) return argbIsRed(c.argb);
+  if (typeof c.indexed === 'number') return c.indexed === 10 || c.indexed === 2;
+  return false;
+}
+function cellIsRed(cell) {
+  const v = cell.value;
+  if (v && Array.isArray(v.richText)) {
+    const runs = v.richText.filter(r => r.text && r.text.trim());
+    if (runs.some(r => fontIsRed(r.font))) return true;
+    if (runs.some(r => !r.font)) return fontIsRed(cell.font);
+    return false;
+  }
+  return fontIsRed(cell.font);
+}
+const UNRESP_RE = /unrespons|not respond|no response/i;
+const ACCEL_RE = /accelerat/i;
+
 const emptyMember = () => ({
   first_name: '', last_name: '', enroll_date: todayStr(),
   class_1: false, class_2: false, class_3: false, class_4: false,
   photo_taken: false, app_complete: false, luncheon_attended: false,
+  luncheon_waived: false, accelerated: false, unresponsive: false,
   assigned_to: '', notes: '', initials: '',
   pastor_assigned: '', certificate_date: '', connect_group: ''
 });
@@ -55,6 +107,7 @@ export default function App() {
   const [fMonth, setFMonth] = useState('');
   const [fSearch, setFSearch] = useState('');
   const [fAssignee, setFAssignee] = useState('');
+  const [fFlag, setFFlag] = useState('');
 
   const [modal, setModal] = useState(null);
   const [editId, setEditId] = useState(null);
@@ -71,6 +124,7 @@ export default function App() {
   const [csvMap, setCsvMap] = useState({ fn: '', ln: '', ed: '' });
   const [iPreview, setIPreview] = useState([]);
   const [iResult, setIResult] = useState(null);
+  const [importSource, setImportSource] = useState('csv');
   const [shCfg, setShCfg] = useState({ ep: '', key: '', org: '', grp: '' });
   const [shStep, setShStep] = useState(1);
   const [shData, setShData] = useState([]);
@@ -124,7 +178,8 @@ export default function App() {
       const fm = fMonth !== '' ? (mo - 1) === parseInt(fMonth) : true;
       const fs = fSearch ? (m.first_name + ' ' + m.last_name).toLowerCase().includes(fSearch.toLowerCase()) : true;
       const fa = fAssignee ? m.assigned_to === fAssignee : true;
-      return fy && fm && fs && fa;
+      const ff = fFlag === 'accelerated' ? !!m.accelerated : fFlag === 'unresponsive' ? !!m.unresponsive : fFlag === 'active' ? !m.unresponsive : true;
+      return fy && fm && fs && fa && ff;
     } catch { return true; }
   });
 
@@ -132,6 +187,8 @@ export default function App() {
   const complete = filtered.filter(m => completionStatus(m) === 'done').length;
   const inProg = filtered.filter(m => completionStatus(m) === 'prog').length;
   const lunch = filtered.filter(m => m.luncheon_attended).length;
+  const unresp = filtered.filter(m => m.unresponsive).length;
+  const accel = filtered.filter(m => m.accelerated).length;
 
   // ── Member CRUD ──────────────────────────────────────────────
   async function updateMember(id, changes) {
@@ -241,13 +298,13 @@ export default function App() {
 
   // ── Export CSV ───────────────────────────────────────────────────────────────
   function exportCSV() {
-    const rows = [['Name','Enrollment Date','Class 1','Class 2','Class 3','Class 4','Classes Attended','Photo Taken','Application Complete','Luncheon Attended','Assigned To','Pastor Assigned','Certificate Date','Connect Group','Notes','Status']];
+    const rows = [['Name','Enrollment Date','Class 1','Class 2','Class 3','Class 4','Classes Attended','Photo Taken','Application Complete','Luncheon Attended','Luncheon Waived','Accelerated','Unresponsive','Assigned To','Pastor Assigned','Certificate Date','Connect Group','Notes','Status']];
     filtered.forEach(m => {
       const classes = [m.class_1, m.class_2, m.class_3, m.class_4];
       rows.push([`${m.first_name} ${m.last_name}`, m.enroll_date,
         ...classes.map(c => c ? 'Y' : 'N'),
         classes.filter(Boolean).length,
-        m.photo_taken ? 'Y' : 'N', m.app_complete ? 'Y' : 'N', m.luncheon_attended ? 'Y' : 'N',
+        m.photo_taken ? 'Y' : 'N', m.app_complete ? 'Y' : 'N', m.luncheon_attended ? 'Y' : 'N', m.luncheon_waived ? 'Y' : 'N', m.accelerated ? 'Y' : 'N', m.unresponsive ? 'Y' : 'N',
         m.assigned_to || '', m.pastor_assigned || '', m.certificate_date || '', m.connect_group || '', m.notes || '', completionLabel(m)]);
     });
     const csv = rows.map(r => r.map(v => `"${String(v || '').replace(/"/g, '""')}"`).join(',')).join('\n');
@@ -312,7 +369,58 @@ export default function App() {
     return v === 'YES' || v === 'Y';
   }
 
+  async function handleXlsxFile(file) {
+    try {
+      const ExcelJS = (await import('exceljs')).default;
+      const wb = new ExcelJS.Workbook();
+      await wb.xlsx.load(await file.arrayBuffer());
+      const ws = wb.worksheets.find(w => /attend/i.test(w.name)) || wb.worksheets[0];
+      if (!ws) throw new Error('No worksheet found in that file.');
+      const hdrRow = ws.getRow(1);
+      const seen = {};
+      const cols = [];
+      for (let c = 1; c <= ws.columnCount; c++) {
+        let name = cellText(hdrRow.getCell(c)).trim();
+        if (!name) continue;
+        seen[name] = (seen[name] || 0) + 1;
+        if (seen[name] > 1) name = `${name} (${seen[name]})`;
+        cols.push({ idx: c, name });
+      }
+      const headers = cols.map(c => c.name);
+      const lastCol = headers.find(h => /last/i.test(h));
+      const rows = [];
+      for (let r = 2; r <= ws.rowCount; r++) {
+        const row = ws.getRow(r);
+        const obj = { __red: {} };
+        cols.forEach(({ idx, name }) => {
+          const cell = row.getCell(idx);
+          const txt = cellText(cell).trim();
+          obj[name] = txt;
+          if (txt && cellIsRed(cell)) obj.__red[name] = true;
+        });
+        const hasName = (obj[headers[0]] || '').trim() && (!lastCol || (obj[lastCol] || '').trim());
+        if (hasName) rows.push(obj);
+      }
+      const nameCol = headers.find(h => /^name$/i.test(h.trim()));
+      const firstCol = headers.find(h => /first/i.test(h));
+      setCsvHeaders(headers);
+      setCsvRows(rows);
+      setCsvMap({
+        fn: nameCol || firstCol || headers[0] || '',
+        ln: nameCol ? '' : (lastCol || headers[1] || ''),
+        ed: headers.find(h => /date.joined|enroll|date/i.test(h)) || headers[3] || '',
+      });
+      setImportSource('xlsx');
+      setIStep(2);
+    } catch (err) {
+      setError('Could not read that spreadsheet: ' + (err.message || err));
+    }
+  }
+
   function handleCSVFile(file) {
+    if (/\.xls$/i.test(file.name)) { setError('Old .xls files are not supported — in Excel use Save As → .xlsx and upload that.'); return; }
+    if (/\.(xlsx|xlsm)$/i.test(file.name)) { handleXlsxFile(file); return; }
+    setImportSource('csv');
     const reader = new FileReader();
     reader.onload = e => {
       const lines = e.target.result.split('\n').filter(l => l.trim());
@@ -348,6 +456,16 @@ export default function App() {
     reader.readAsText(file);
   }
 
+  function rowFlags(row) {
+    const redName = !!(row.__red && ((csvMap.fn && row.__red[csvMap.fn]) || (csvMap.ln && row.__red[csvMap.ln])));
+    const commentCol = csvHeaders.find(h => /comment|note/i.test(h));
+    const comment = commentCol ? (row[commentCol] || '') : '';
+    return {
+      unresponsive: redName || UNRESP_RE.test(comment),
+      accelerated: ACCEL_RE.test(comment),
+    };
+  }
+
   function splitName(raw) {
     const parts = (raw || '').trim().split(/\s+/);
     if (parts.length === 1) return { fn: parts[0], ln: '' };
@@ -365,7 +483,8 @@ export default function App() {
       }
       const dup = members.some(m => m.first_name.toLowerCase().trim() === fn.toLowerCase() && m.last_name.toLowerCase().trim() === ln.toLowerCase());
       const ed = parseDate(row[csvMap.ed] || '') || todayStr();
-      return { fn, ln, ed, dup };
+      const fl = rowFlags(row);
+      return { fn, ln, ed, dup, unresp: fl.unresponsive, accel: fl.accelerated };
     });
     setIPreview(prev); setIStep(3);
   }
@@ -373,6 +492,7 @@ export default function App() {
   async function doImport() {
     setSaving(true);
     const toInsert = [];
+    const toFlag = [];
     csvRows.forEach(row => {
       let fn = (row[csvMap.fn] || '').trim();
       let ln = csvMap.ln ? (row[csvMap.ln] || '').trim() : '';
@@ -382,10 +502,19 @@ export default function App() {
         fn = split.fn; ln = split.ln;
       }
       if (!fn) return;
-      if (members.some(m => m.first_name.toLowerCase().trim() === fn.toLowerCase() && m.last_name.toLowerCase().trim() === ln.toLowerCase())) return;
+      const headers = csvHeaders;
+      const flags = rowFlags(row);
+      const existing = members.find(m => m.first_name.toLowerCase().trim() === fn.toLowerCase() && m.last_name.toLowerCase().trim() === ln.toLowerCase());
+      if (existing) {
+        // Already in the roster — don't duplicate, but carry over newly detected flags
+        const changes = {};
+        if (flags.unresponsive && !existing.unresponsive) changes.unresponsive = true;
+        if (flags.accelerated && !existing.accelerated) changes.accelerated = true;
+        if (Object.keys(changes).length) toFlag.push({ id: existing.id, changes });
+        return;
+      }
 
       // Smart field detection — works with Shelby Next AND the DLC tracker format
-      const headers = csvHeaders;
       const dateJoined = parseDate(row[csvMap.ed] || '');
       const enrollDate = dateJoined || todayStr();
 
@@ -430,6 +559,9 @@ export default function App() {
         photo_taken: photoTaken,
         app_complete: appComplete,
         luncheon_attended: false,
+        luncheon_waived: false,
+        accelerated: flags.accelerated,
+        unresponsive: flags.unresponsive,
         assigned_to: '',
         notes: notes,
         initials: '',
@@ -455,8 +587,12 @@ export default function App() {
         insertedCount += (data || chunk).length;
       }
     }
+    for (const f of toFlag) {
+      const { error } = await supabase.from('members').update(f.changes).eq('id', f.id);
+      if (error) { setError('Could not update flags: ' + error.message); break; }
+    }
     await fetchAll();
-    setIResult({ added: toInsert.length, skipped });
+    setIResult({ added: toInsert.length, skipped, flagged: toFlag.length });
     setIStep(4);
     setSaving(false);
   }
@@ -560,6 +696,13 @@ export default function App() {
           <option value="">All months</option>
           {MONTHS.map((m, i) => <option key={i} value={i}>{m}</option>)}
         </select>
+        <label>Show</label>
+        <select value={fFlag} onChange={e => setFFlag(e.target.value)}>
+          <option value="">Everyone</option>
+          <option value="active">Hide unresponsive</option>
+          <option value="accelerated">Accelerated only</option>
+          <option value="unresponsive">Unresponsive only</option>
+        </select>
         <label>Assignee</label>
         <select value={fAssignee} onChange={e => setFAssignee(e.target.value)}>
           <option value="">All assignees</option>
@@ -575,6 +718,8 @@ export default function App() {
         <div className="stat-card"><div className="stat-label">Fully complete</div><div className="stat-val green">{complete}</div></div>
         <div className="stat-card"><div className="stat-label">In progress</div><div className="stat-val amber">{inProg}</div></div>
         <div className="stat-card"><div className="stat-label">Luncheon attended</div><div className="stat-val blue">{lunch}</div></div>
+        <div className="stat-card"><div className="stat-label">Accelerated</div><div className="stat-val purple">{accel}</div></div>
+        <div className="stat-card"><div className="stat-label">Unresponsive</div><div className="stat-val red">{unresp}</div></div>
       </div>
 
       {/* TABLE */}
@@ -584,13 +729,13 @@ export default function App() {
             <tr>
               <th>Member name</th><th>Enrolled</th>
               <th className="center">C1</th><th className="center">C2</th><th className="center">C3</th><th className="center">C4</th>
-              <th className="center">Photo</th><th className="center">App</th><th className="center">Luncheon</th>
+              <th className="center">Photo</th><th className="center">App</th><th className="center">Luncheon</th><th className="center">Lunch waived</th><th className="center">Accel.</th><th className="center">Unresp.</th>
               <th>Assigned to</th><th>Pastor</th><th>Cert. Date</th><th>Connect Group</th><th>Notes</th><th>Status</th><th></th>
             </tr>
           </thead>
           <tbody>
             {filtered.length === 0 ? (
-              <tr><td colSpan={16} className="empty">No members found for this filter</td></tr>
+              <tr><td colSpan={19} className="empty">No members found for this filter</td></tr>
             ) : filtered.map(m => {
               const s = completionStatus(m);
               return (
@@ -605,6 +750,9 @@ export default function App() {
                   <td className="center"><input type="checkbox" checked={!!m.photo_taken} onChange={() => updateMember(m.id, { photo_taken: !m.photo_taken })} /></td>
                   <td className="center"><input type="checkbox" checked={!!m.app_complete} onChange={() => updateMember(m.id, { app_complete: !m.app_complete })} /></td>
                   <td className="center"><input type="checkbox" checked={!!m.luncheon_attended} onChange={() => updateMember(m.id, { luncheon_attended: !m.luncheon_attended })} /></td>
+                  <td className="center"><input type="checkbox" checked={!!m.luncheon_waived} onChange={() => updateMember(m.id, { luncheon_waived: !m.luncheon_waived })} title="Counts as complete without the luncheon" /></td>
+                  <td className="center"><input type="checkbox" checked={!!m.accelerated} onChange={() => updateMember(m.id, { accelerated: !m.accelerated })} /></td>
+                  <td className="center"><input type="checkbox" checked={!!m.unresponsive} onChange={() => updateMember(m.id, { unresponsive: !m.unresponsive })} /></td>
                   <td>
                     <select className="inline-select" value={m.assigned_to || ''} onChange={e => updateMember(m.id, { assigned_to: e.target.value })}>
                       <option value="">Unassigned</option>
@@ -626,7 +774,7 @@ export default function App() {
                   </td>
                   <td><input className="inline-input" type="text" value={m.notes || ''} placeholder="Notes..." onChange={e => updateMember(m.id, { notes: e.target.value })} /></td>
 
-                  <td><span className={`status-badge status-${s}`}>{completionLabel(m)}</span></td>
+                  <td><span className={`status-badge status-${s}`}>{completionLabel(m)}</span>{m.accelerated && <span className="status-badge status-accel">Accelerated</span>}{m.luncheon_waived && !m.luncheon_attended && s === 'done' && <span className="status-badge status-new" style={{marginLeft:4}} title="Luncheon waived">No lunch</span>}</td>
                   <td>
                     <div className="row-actions">
                       <button className="btn btn-sm" onClick={() => openEdit(m.id)}>✎</button>
@@ -673,6 +821,12 @@ export default function App() {
               <label className="check-label"><input type="checkbox" checked={form.app_complete} onChange={e => setForm(f => ({ ...f, app_complete: e.target.checked }))} /> App complete</label>
               <label className="check-label"><input type="checkbox" checked={form.luncheon_attended} onChange={e => setForm(f => ({ ...f, luncheon_attended: e.target.checked }))} /> Luncheon attended</label>
             </div>
+            <div className="form-grid-3">
+              <label className="check-label"><input type="checkbox" checked={!!form.luncheon_waived} onChange={e => setForm(f => ({ ...f, luncheon_waived: e.target.checked }))} /> Luncheon waived</label>
+              <label className="check-label"><input type="checkbox" checked={!!form.accelerated} onChange={e => setForm(f => ({ ...f, accelerated: e.target.checked }))} /> Accelerated</label>
+              <label className="check-label"><input type="checkbox" checked={!!form.unresponsive} onChange={e => setForm(f => ({ ...f, unresponsive: e.target.checked }))} /> Unresponsive</label>
+            </div>
+            <p style={{fontSize:12,color:'var(--text-muted)',margin:'-6px 0 12px'}}>Luncheon waived lets a member show Complete without attending the luncheon.</p>
             <div className="section-divider">Assignments</div>
             <div className="form-grid-2">
               <div className="form-row">
@@ -790,10 +944,10 @@ export default function App() {
                 <div className="steps-row">{['Upload','Map','Preview','Done'].map((l,i) => <span key={l} className={`step ${i===0?'step-active':'step-inactive'}`}><span className="step-num">{i+1}</span>{l}</span>)}</div>
                 <div className="drop-zone" onClick={() => document.getElementById('csvfi').click()} onDragOver={e=>{e.preventDefault();e.currentTarget.classList.add('dragover');}} onDragLeave={e=>e.currentTarget.classList.remove('dragover')} onDrop={e=>{e.preventDefault();e.currentTarget.classList.remove('dragover');if(e.dataTransfer.files[0])handleCSVFile(e.dataTransfer.files[0]);}}>
                   <div className="dz-icon">⬆</div>
-                  <p>Drop your CSV file here, or click to browse</p>
-                  <p className="dz-hint">Supports Shelby Next exports or any CSV with name + date columns</p>
+                  <p>Drop your spreadsheet here, or click to browse</p>
+                  <p className="dz-hint">Upload an .xlsx to detect names in red text as Unresponsive. CSV also works (colors can't be read from CSV).</p>
                 </div>
-                <input type="file" id="csvfi" accept=".csv" style={{display:'none'}} onChange={e=>{if(e.target.files[0])handleCSVFile(e.target.files[0]);}} />
+                <input type="file" id="csvfi" accept=".csv,.xlsx,.xlsm" style={{display:'none'}} onChange={e=>{if(e.target.files[0])handleCSVFile(e.target.files[0]);}} />
                 <button className="btn btn-amber" onClick={loadSample}>Load sample CSV to test</button>
                 <div className="modal-footer"><button className="btn" onClick={closeModal}>Cancel</button></div>
               </>)}
@@ -820,9 +974,14 @@ export default function App() {
               {iStep === 3 && (<>
                 <div className="steps-row">{['Upload','Map','Preview','Done'].map((l,i)=><span key={l} className={`step ${i===2?'step-active':i<2?'step-done':'step-inactive'}`}><span className="step-num">{i<2?'✓':i+1}</span>{l}</span>)}</div>
                 <p className="modal-sub">Preview of first {iPreview.length} rows.</p>
+                <p className="modal-sub" style={{color: importSource==='xlsx' ? 'var(--text)' : 'var(--text-muted)'}}>
+                  {importSource==='xlsx'
+                    ? `Red-text names found: ${csvRows.filter(r=>rowFlags(r).unresponsive).length} marked Unresponsive.`
+                    : 'CSV files cannot carry text color. Only comments mentioning "unresponsive" / "not responding" are flagged. Upload the .xlsx to catch red names.'}
+                </p>
                 <table className="preview-table">
-                  <thead><tr><th>Name</th><th>Date</th><th>Status</th></tr></thead>
-                  <tbody>{iPreview.map((r,i)=><tr key={i} className={r.dup?'dup-row':''}><td>{(r.fn+' '+r.ln).trim()||'—'}</td><td>{r.ed}</td><td className={r.dup?'dup-text':'new-text'}>{r.dup?'Duplicate':'New'}</td></tr>)}</tbody>
+                  <thead><tr><th>Name</th><th>Date</th><th>Flags</th><th>Status</th></tr></thead>
+                  <tbody>{iPreview.map((r,i)=><tr key={i} className={r.dup?'dup-row':''}><td>{(r.fn+' '+r.ln).trim()||'—'}</td><td>{r.ed}</td><td>{r.unresp&&<span className="status-badge status-unresp">Unresponsive</span>} {r.accel&&<span className="status-badge status-accel">Accelerated</span>}</td><td className={r.dup?'dup-text':'new-text'}>{r.dup?'Duplicate':'New'}</td></tr>)}</tbody>
                 </table>
                 <div className="modal-footer modal-footer-split">
                   <button className="btn" onClick={()=>setIStep(2)}>← Back</button>
@@ -833,6 +992,7 @@ export default function App() {
                 <div className="import-result import-ok">
                   <div className="ir-icon">✓</div>
                   <strong>{iResult.added} member{iResult.added!==1?'s':''} imported successfully</strong>
+                  {iResult.flagged>0&&<p>{iResult.flagged} existing member{iResult.flagged!==1?'s':''} flagged (Unresponsive/Accelerated)</p>}
                   {iResult.skipped>0&&<p>{iResult.skipped} skipped (duplicates or blank names)</p>}
                 </div>
                 <div className="modal-footer"><button className="btn btn-primary" onClick={closeModal}>Done — view roster</button></div>
